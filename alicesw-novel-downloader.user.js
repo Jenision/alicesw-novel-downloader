@@ -12,7 +12,6 @@
 // @grant        GM_registerMenuCommand
 // @run-at       document-idle
 // @noframes
-// @license      MIT
 // ==/UserScript==
 
 (function () {

@@ -56,7 +56,6 @@
 - **刷新页面后进度会保留吗？**
   不会。按轻量化设计仅使用内存状态，不占用浏览器本地存储；追更长篇时可直接使用面板中的「下载章节范围」功能只下载新章节。
 
-## 致谢与许可
+## 致谢
 
 - 参考了 [404-novel-project/novel-downloader](https://github.com/404-novel-project/novel-downloader) 的新版站点目录解析与同源页面渲染思路。
-- 本项目基于 [MIT License](./LICENSE) 开源，仅供个人学习与合理备份使用，请尊重作者与站点权益。
