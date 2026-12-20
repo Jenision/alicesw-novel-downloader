@@ -2,8 +2,8 @@
 // @name         爱丽丝书屋小说下载器
 // @name:en      alicesw-novel-downloader
 // @namespace    https://github.com/Jenision/alicesw-novel-downloader
-// @version      1.0.0
-// @description  专为新版爱丽丝书屋（alicesw.com）设计的轻量级纯 TXT 小说下载脚本，输出阅读器友好格式（便于 Readest 自动分章转 EPUB）。
+// @version      1.1.0
+// @description  专为新版爱丽丝书屋（alicesw.com）设计的轻量级纯 TXT 小说下载脚本。
 // @author       Jenision
 // @homepageURL  https://github.com/Jenision/alicesw-novel-downloader
 // @downloadURL  https://raw.githubusercontent.com/Jenision/alicesw-novel-downloader/main/alicesw-novel-downloader.user.js
@@ -29,15 +29,28 @@
   const CHAPTER_HEADING_RE = /^(?:第\s*[0-9零一二三四五六七八九十百千万两]+\s*[章节回卷部篇集]|序章|序言|序|楔子|引子|前言|后记|尾声|终章|番外|外传|特别篇|卷\s*[0-9零一二三四五六七八九十百千万两]+|Chapter\s+\d+|Prologue|Epilogue)/i;
   const INVALID_FILENAME_RE = /[\\/:*?"<>|\u0000-\u001F]/g;
 
-  const DEFAULT_CONCURRENCY = 2;
+  const DEFAULT_CONCURRENCY = 8;
   const MIN_CONCURRENCY = 1;
-  const MAX_CONCURRENCY = 3;
+  const MAX_CONCURRENCY = 32;
+  const DELAY_PRESETS = [
+    { id: 'fastest', label: '极快', ms: 0 },
+    { id: 'fast', label: '快速', ms: 300 },
+    { id: 'normal', label: '标准', ms: 800 },
+    { id: 'slow', label: '慢速', ms: 1500 },
+    { id: 'slowest', label: '极慢', ms: 3000 },
+  ];
+  const DEFAULT_DELAY_PRESET = 'normal';
   const DEFAULT_DELAY_MS = 800;
   const MIN_DELAY_MS = 0;
   const MAX_DELAY_MS = 5000;
   const IFRAME_TIMEOUT_MS = 25000;
   const IFRAME_POLL_MS = 250;
   const RETRY_DELAYS_MS = [1000, 2500];
+
+  function getDelayMsByPreset(presetId) {
+    const preset = DELAY_PRESETS.find((item) => item.id === presetId);
+    return preset ? preset.ms : DEFAULT_DELAY_MS;
+  }
 
   function clamp(num, min, max, fallback) {
     const n = Number(num);
@@ -161,13 +174,6 @@
     if (safeBook.author) {
       headerLines.push(`作者：${normalizeTextLine(safeBook.author)}`);
     }
-    if (safeBook.category) {
-      headerLines.push(`分类：${normalizeTextLine(safeBook.category)}`);
-    }
-    if (safeBook.url) {
-      headerLines.push(`来源：${safeBook.url}`);
-    }
-    headerLines.push(`范围：第 ${rangeStart} - ${rangeEnd} 章（共 ${Math.max(0, rangeEnd - rangeStart + 1)} 章）`);
 
     const synopsisLines = normalizeParagraphs(safeBook.synopsis || '', '');
     if (synopsisLines.length > 0) {
@@ -537,7 +543,11 @@
    * 4. In-Memory Download Controller
    * ========================================================================== */
 
-  function createDownloadController({ onUpdate, fetchChapter = fetchChapterViaIframe }) {
+  function createDownloadController({
+    onUpdate,
+    fetchChapter = fetchChapterViaIframe,
+    autoDownload = true,
+  }) {
     let book = null;
     let chapters = [];
     let catalogSource = 'none';
@@ -741,7 +751,7 @@
       emit();
 
       let nextIndex = 0;
-      let lastDispatchTime = 0;
+      let nextDispatchAt = 0;
 
       const worker = async () => {
         while (myRunId === runId && status !== 'cancelled') {
@@ -752,9 +762,12 @@
           if (idx >= chapterList.length) break;
           const chapter = chapterList[idx];
 
-          // Polite spacing between chapter starts
-          if (safeDelay > 0 && lastDispatchTime > 0) {
-            const waitMs = Math.max(0, lastDispatchTime + safeDelay - Date.now());
+          // Reserve a dispatch slot so higher concurrency stays evenly paced
+          if (safeDelay > 0) {
+            const now = Date.now();
+            const scheduledAt = Math.max(now, nextDispatchAt);
+            nextDispatchAt = scheduledAt + safeDelay;
+            const waitMs = scheduledAt - now;
             if (waitMs > 0) {
               const sleepAc = new AbortController();
               activeControllers.add(sleepAc);
@@ -771,7 +784,6 @@
           await waitWhilePaused(myRunId);
           if (myRunId !== runId || status === 'cancelled') break;
 
-          lastDispatchTime = Date.now();
           activeCount += 1;
           emit();
 
@@ -802,12 +814,17 @@
       await Promise.all(workers);
 
       if (myRunId !== runId) return;
-      if (status === 'running') {
+      const finishedNormally = status === 'running';
+      if (finishedNormally) {
         elapsedMs += Date.now() - startedAt;
         status = 'done';
       }
       clearElapsedTimer();
       emit();
+
+      if (finishedNormally && autoDownload && getStats().rangeOk > 0) {
+        exportTxt();
+      }
     }
 
     function start(startIdx, endIdx, opts = {}) {
@@ -823,6 +840,9 @@
       if (pending.length === 0) {
         status = 'done';
         emit();
+        if (autoDownload && getStats().rangeOk > 0) {
+          exportTxt();
+        }
         return;
       }
       void runQueue(pending, opts);
@@ -1035,11 +1055,6 @@
       font-weight: 700;
       color: var(--text);
     }
-    .header-sub {
-      margin: 2px 0 0;
-      font-size: 12px;
-      color: var(--text-muted);
-    }
     .close-btn {
       width: 28px;
       height: 28px;
@@ -1132,7 +1147,8 @@
       align-items: center;
       gap: 6px;
     }
-    input[type="number"] {
+    input[type="number"],
+    select {
       width: 100%;
       min-width: 0;
       padding: 7px 9px;
@@ -1144,10 +1160,12 @@
       font-size: 13px;
       outline: none;
     }
-    input[type="number"]:focus {
+    input[type="number"]:focus,
+    select:focus {
       border-color: var(--primary);
     }
-    input[type="number"]:disabled {
+    input[type="number"]:disabled,
+    select:disabled {
       opacity: 0.6;
       cursor: not-allowed;
     }
@@ -1294,12 +1312,6 @@
       color: var(--text-muted);
       margin-left: 4px;
     }
-
-    .tip {
-      font-size: 11.5px;
-      color: var(--text-muted);
-      line-height: 1.5;
-    }
   `;
 
   class DownloaderUI {
@@ -1314,7 +1326,7 @@
       this.catalogError = '';
       this.catalogLoadedForKey = '';
       this.concurrency = DEFAULT_CONCURRENCY;
-      this.delayMs = DEFAULT_DELAY_MS;
+      this.delayPreset = DEFAULT_DELAY_PRESET;
       this.els = {};
 
       this._onKeyDown = (e) => {
@@ -1363,11 +1375,13 @@
       panel.setAttribute('role', 'dialog');
       panel.setAttribute('aria-modal', 'true');
       panel.setAttribute('aria-label', '爱丽丝书屋 TXT 下载器');
+      const delayOptionsHtml = DELAY_PRESETS.map(
+        (preset) => `<option value="${preset.id}">${preset.label}</option>`
+      ).join('');
       panel.innerHTML = `
         <div class="header">
           <div>
             <h2 class="header-title">爱丽丝书屋 TXT 下载器</h2>
-            <p class="header-sub">输出阅读器友好格式，适合 Readest 自动分章转 EPUB</p>
           </div>
           <button type="button" class="close-btn" data-role="close" aria-label="关闭">&times;</button>
         </div>
@@ -1398,12 +1412,12 @@
 
           <div class="grid">
             <div class="field">
-              <label for="alicesw-concurrency">并发数（1-3）</label>
-              <input id="alicesw-concurrency" type="number" min="1" max="3" step="1" data-role="concurrency" />
+              <label for="alicesw-concurrency">并发数（1-32）</label>
+              <input id="alicesw-concurrency" type="number" min="1" max="32" step="1" data-role="concurrency" />
             </div>
             <div class="field">
-              <label for="alicesw-delay">请求间隔（ms）</label>
-              <input id="alicesw-delay" type="number" min="0" max="5000" step="100" data-role="delay" />
+              <label for="alicesw-delay">请求间隔</label>
+              <select id="alicesw-delay" data-role="delay">${delayOptionsHtml}</select>
             </div>
           </div>
 
@@ -1423,17 +1437,12 @@
             <button type="button" class="btn" data-role="pause" hidden>暂停</button>
             <button type="button" class="btn danger" data-role="cancel" hidden>取消</button>
             <button type="button" class="btn" data-role="retry" hidden>重试失败</button>
-            <button type="button" class="btn" data-role="export" disabled>导出 TXT</button>
           </div>
 
           <details class="failed-box" data-role="failed-box" hidden>
             <summary data-role="failed-summary">失败章节（0）</summary>
             <ul class="failed-list" data-role="failed-list"></ul>
           </details>
-
-          <div class="tip">
-            提示：章节通过当前浏览器会话同源加载渲染（仅使用内存状态，不占用本地存储）。若遇付费或无权章节，脚本会按站点权限提示并跳过。
-          </div>
         </div>
       `;
 
@@ -1471,14 +1480,13 @@
         pause: q('pause'),
         cancel: q('cancel'),
         retry: q('retry'),
-        exportBtn: q('export'),
         failedBox: q('failed-box'),
         failedSummary: q('failed-summary'),
         failedList: q('failed-list'),
       };
 
       this.els.concurrency.value = String(this.concurrency);
-      this.els.delay.value = String(this.delayMs);
+      this.els.delay.value = this.delayPreset;
 
       this.els.close.addEventListener('click', () => this.closePanel());
       this.els.refresh.addEventListener('click', () => this.loadCatalog(true));
@@ -1504,8 +1512,11 @@
         this.els.concurrency.value = String(this.concurrency);
       });
       this.els.delay.addEventListener('change', () => {
-        this.delayMs = clamp(this.els.delay.value, MIN_DELAY_MS, MAX_DELAY_MS, DEFAULT_DELAY_MS);
-        this.els.delay.value = String(this.delayMs);
+        const nextPreset = this.els.delay.value;
+        this.delayPreset = DELAY_PRESETS.some((p) => p.id === nextPreset)
+          ? nextPreset
+          : DEFAULT_DELAY_PRESET;
+        this.els.delay.value = this.delayPreset;
       });
 
       this.els.start.addEventListener('click', () => {
@@ -1515,10 +1526,13 @@
           MAX_CONCURRENCY,
           DEFAULT_CONCURRENCY
         );
-        this.delayMs = clamp(this.els.delay.value, MIN_DELAY_MS, MAX_DELAY_MS, DEFAULT_DELAY_MS);
+        const nextPreset = this.els.delay.value;
+        this.delayPreset = DELAY_PRESETS.some((p) => p.id === nextPreset)
+          ? nextPreset
+          : DEFAULT_DELAY_PRESET;
         this.controller.start(this.els.rangeStart.value, this.els.rangeEnd.value, {
           concurrency: this.concurrency,
-          delayMs: this.delayMs,
+          delayMs: getDelayMsByPreset(this.delayPreset),
         });
       });
 
@@ -1536,11 +1550,9 @@
       this.els.retry.addEventListener('click', () => {
         this.controller.retryFailed({
           concurrency: this.concurrency,
-          delayMs: this.delayMs,
+          delayMs: getDelayMsByPreset(this.delayPreset),
         });
       });
-
-      this.els.exportBtn.addEventListener('click', () => this.controller.exportTxt());
 
       document.addEventListener('keydown', this._onKeyDown);
       this.render(this.controller.getSnapshot());
@@ -1670,7 +1682,12 @@
         idle: '就绪',
         running: '下载中…',
         paused: '已暂停',
-        done: failed > 0 ? '完成（含失败章节）' : '下载完成',
+        done:
+          rangeOk === 0
+            ? '下载失败'
+            : failed > 0
+              ? '完成（含失败章节），已自动保存'
+              : '下载完成，已自动保存',
         cancelled: '已取消',
       };
       e.statusText.textContent = statusLabels[snap.status] || '就绪';
@@ -1685,7 +1702,7 @@
       e.start.disabled = this.catalogLoading || totalChapters === 0;
       e.start.textContent =
         snap.status === 'done' || snap.status === 'cancelled'
-          ? (failed > 0 ? '补齐未下章节' : '重新检查并下载')
+          ? (failed > 0 ? '补齐未下章节' : '重新下载')
           : '开始下载';
 
       e.pause.hidden = !isBusy;
@@ -1694,9 +1711,6 @@
 
       e.retry.hidden = isBusy || failed === 0;
       e.retry.textContent = `重试失败 (${failed})`;
-
-      e.exportBtn.disabled = rangeOk === 0;
-      e.exportBtn.textContent = rangeOk > 0 ? `导出 TXT (${rangeOk})` : '导出 TXT';
 
       // Failed chapters list
       if (failedList.length > 0) {
