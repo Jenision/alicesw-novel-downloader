@@ -1,0 +1,16 @@
+name: 功能建议
+description: 提出新功能想法或体验改进建议
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: 建议内容
+      description: 简明描述希望新增或改进的功能
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: 使用场景与期望效果
+      description: 说明该功能解决什么问题，或附上参考示例
